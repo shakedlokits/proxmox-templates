@@ -1,81 +1,65 @@
 #!/usr/bin/env bash
 # create-lxc.sh — run on the PROXMOX HOST as root.
 #
-# Creates an unprivileged Debian 13 LXC sized for a 6-core / 16 GB host,
-# then pushes provision.sh into it and runs it.
+# Creates an unprivileged Debian 13 LXC, runs provision.sh in it, then turns
+# it into a Proxmox template you clone devboxes from.
 #
-# Straight from GitHub (nothing to clone):
-#   bash -c "$(curl -fsSL https://raw.githubusercontent.com/shakedlokits/proxmox-templates/main/create-lxc.sh)"
-#   CTID=9001 MEM=4096 bash -c "$(curl -fsSL .../create-lxc.sh)"
+#   SSH_PUBKEY="ssh-ed25519 AAAA... t3" \
+#     bash -c "$(curl -fsSL https://raw.githubusercontent.com/shakedlokits/proxmox-templates/main/create-lxc.sh)"
 #
-# From a clone:
-#   CTID=9000 ./create-lxc.sh
-#
-# provision.sh is taken from next to this script if present, otherwise
-# downloaded from REPO@REF on GitHub.
-#
-# Env overrides: CTID, STORAGE, CORES, MEM, DISK, BRIDGE, REPO, REF
+# SSH_PUBKEY: the public key of the machine that runs T3 Code; it may log in as `dev`.
+# Optional:   CTID (9000) CORES (2) MEM (3072) DISK (24) STORAGE (local-lvm) BRIDGE (vmbr0)
 set -euo pipefail
 
+: "${SSH_PUBKEY:?set SSH_PUBKEY to the T3 machine public key}"
 CTID="${CTID:-9000}"
-STORAGE="${STORAGE:-local-lvm}"
 CORES="${CORES:-2}"
 MEM="${MEM:-3072}"
 DISK="${DISK:-24}"
+STORAGE="${STORAGE:-local-lvm}"
 BRIDGE="${BRIDGE:-vmbr0}"
-REPO="${REPO:-shakedlokits/proxmox-templates}"
-REF="${REF:-main}"
+RAW="https://raw.githubusercontent.com/shakedlokits/proxmox-templates/main"
 
-# Locate provision.sh: local copy first, else GitHub.
-HERE=""
-[ -n "${BASH_SOURCE[0]:-}" ] && HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+pct status "$CTID" >/dev/null 2>&1 && { echo "!! CT $CTID already exists" >&2; exit 1; }
+
 PROVISION="$(mktemp)"; trap 'rm -f "$PROVISION"' EXIT
-if [ -n "$HERE" ] && [ -f "$HERE/provision.sh" ]; then
-  cp "$HERE/provision.sh" "$PROVISION"
-else
-  echo "==> Fetching provision.sh from github.com/${REPO}@${REF}"
-  curl -fsSL "https://raw.githubusercontent.com/${REPO}/${REF}/provision.sh" -o "$PROVISION"
-fi
+curl -fsSL "$RAW/provision.sh" -o "$PROVISION"
 
-echo "==> Refreshing appliance list"
+echo "==> Debian 13 template"
 pveam update >/dev/null
+TPL="$(pveam available --section system | awk '$2 ~ /^debian-13-standard/ {t=$2} END {print t}')"
+[ -n "$TPL" ] || { echo "!! debian-13-standard not available" >&2; exit 1; }
+grep -q "$TPL" <<<"$(pveam list local)" || pveam download local "$TPL"
 
-TPL_NAME="$(pveam available --section system | awk '$2 ~ /^debian-13-standard/ {print $2; exit}')"
-[ -n "${TPL_NAME}" ] || { echo "!! No debian-13-standard template available." >&2; exit 1; }
-pveam list local 2>/dev/null | grep -q "${TPL_NAME}" || pveam download local "${TPL_NAME}"
-
-pct status "${CTID}" >/dev/null 2>&1 && { echo "!! CT ${CTID} already exists." >&2; exit 1; }
-
-echo "==> Creating CT ${CTID} (unprivileged, ${CORES} vCPU / ${MEM} MB / ${DISK} GB)"
-pct create "${CTID}" "local:vztmpl/${TPL_NAME}" \
+echo "==> Creating CT $CTID ($CORES vCPU / $MEM MB / $DISK GB)"
+pct create "$CTID" "local:vztmpl/$TPL" \
   --hostname devbox \
-  --cores "${CORES}" --memory "${MEM}" --swap 512 \
-  --rootfs "${STORAGE}:${DISK}" \
-  --net0 "name=eth0,bridge=${BRIDGE},ip=dhcp" \
-  --unprivileged 1 \
-  --features nesting=1 \
-  --onboot 0 \
-  --description "Agent devbox: unprivileged; opencode/claude; node/python/uv; hyperframes; whisper.cpp; vectorcraft/solidcraft CLIs"
+  --cores "$CORES" --memory "$MEM" --swap 512 \
+  --rootfs "$STORAGE:$DISK" \
+  --net0 "name=eth0,bridge=$BRIDGE,ip=dhcp" \
+  --unprivileged 1 --features nesting=1 \
+  --description "Agent devbox template — github.com/shakedlokits/proxmox-templates"
+pct start "$CTID"
 
-pct start "${CTID}"
-
-echo "==> Waiting for network"
 for _ in $(seq 1 30); do
-  pct exec "${CTID}" -- getent hosts deb.debian.org >/dev/null 2>&1 && break
+  pct exec "$CTID" -- getent hosts deb.debian.org >/dev/null 2>&1 && break
   sleep 2
 done
 
-echo "==> Provisioning CT ${CTID}"
-pct push "${CTID}" "$PROVISION" /root/provision.sh
-pct exec "${CTID}" -- bash /root/provision.sh
+echo "==> Provisioning (takes a while: whisper.cpp compiles)"
+pct push "$CTID" "$PROVISION" /root/provision.sh
+pct exec "$CTID" -- env SSH_PUBKEY="$SSH_PUBKEY" bash /root/provision.sh
 
-IP="$(pct exec "${CTID}" -- hostname -I 2>/dev/null | awk '{print $1}')"
+echo "==> Converting to template"
+# Clones must not share SSH host keys / machine-id: Debian regenerates both on
+# a clone's first boot when they are cleared here.
+pct exec "$CTID" -- bash -c 'apt-get clean; rm -f /root/provision.sh /etc/ssh/ssh_host_*; echo uninitialized > /etc/machine-id'
+pct stop "$CTID"
+pct template "$CTID"
 
 cat <<EOF
 
-==> CT ${CTID} provisioned, at ${IP:-<dhcp>}
-
-Freeze into a template when happy:
-  pct stop ${CTID} && pct template ${CTID}
-  pct clone ${CTID} 101 --full --hostname dev-01 && pct start 101
+==> Template $CTID ready. New devbox:
+  pct clone $CTID 101 --full --hostname dev-01 && pct start 101
+Then log in once as dev:  ssh dev@<ip>  ->  claude auth login ; opencode auth login
 EOF
