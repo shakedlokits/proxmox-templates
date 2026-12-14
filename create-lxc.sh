@@ -1,23 +1,22 @@
 #!/usr/bin/env bash
 # create-lxc.sh — run on the PROXMOX HOST as root.
 #
-# Creates an unprivileged Debian 13 LXC, runs provision.sh in it, then turns
-# it into a Proxmox template you clone devboxes from.
+# Creates a ready-to-use unprivileged Debian 13 LXC agent devbox:
 #
 #   bash -c "$(curl -fsSL https://raw.githubusercontent.com/shakedlokits/proxmox-templates/main/create-lxc.sh)"
+#   NAME=my-devbox bash -c "$(curl -fsSL https://raw.githubusercontent.com/shakedlokits/proxmox-templates/main/create-lxc.sh)"
 #
-# Optional:   CTID (9000) CORES (2) MEM (3072) DISK (24) STORAGE (local-lvm) BRIDGE (vmbr0)
+# Optional: NAME (devbox) CTID (next free) CORES (2) MEM (3072) DISK (24) STORAGE (local-lvm) BRIDGE (vmbr0)
 set -euo pipefail
 
-CTID="${CTID:-9000}"
+NAME="${NAME:-devbox}"
+CTID="${CTID:-$(pvesh get /cluster/nextid)}"
 CORES="${CORES:-2}"
 MEM="${MEM:-3072}"
 DISK="${DISK:-24}"
 STORAGE="${STORAGE:-local-lvm}"
 BRIDGE="${BRIDGE:-vmbr0}"
 RAW="https://raw.githubusercontent.com/shakedlokits/proxmox-templates/main"
-
-pct status "$CTID" >/dev/null 2>&1 && { echo "!! CT $CTID already exists" >&2; exit 1; }
 
 PROVISION="$(mktemp)"; trap 'rm -f "$PROVISION"' EXIT
 curl -fsSL "$RAW/provision.sh" -o "$PROVISION"
@@ -28,14 +27,14 @@ TPL="$(pveam available --section system | awk '$2 ~ /^debian-13-standard/ {t=$2}
 [ -n "$TPL" ] || { echo "!! debian-13-standard not available" >&2; exit 1; }
 grep -q "$TPL" <<<"$(pveam list local)" || pveam download local "$TPL"
 
-echo "==> Creating CT $CTID ($CORES vCPU / $MEM MB / $DISK GB)"
+echo "==> Creating CT $CTID '$NAME' ($CORES vCPU / $MEM MB / $DISK GB)"
 pct create "$CTID" "local:vztmpl/$TPL" \
-  --hostname devbox \
+  --hostname "$NAME" \
   --cores "$CORES" --memory "$MEM" --swap 512 \
   --rootfs "$STORAGE:$DISK" \
   --net0 "name=eth0,bridge=$BRIDGE,ip=dhcp" \
   --unprivileged 1 --features nesting=1 \
-  --description "Agent devbox template — github.com/shakedlokits/proxmox-templates"
+  --description "Agent devbox — github.com/shakedlokits/proxmox-templates"
 pct start "$CTID"
 
 for _ in $(seq 1 30); do
@@ -46,16 +45,10 @@ done
 echo "==> Provisioning (takes a while: whisper.cpp compiles)"
 pct push "$CTID" "$PROVISION" /root/provision.sh
 pct exec "$CTID" -- bash /root/provision.sh
-
-echo "==> Converting to template"
-# Clones must not share a machine-id: systemd makes a new one on first boot.
-pct exec "$CTID" -- bash -c 'apt-get clean; rm -f /root/provision.sh; echo uninitialized > /etc/machine-id'
-pct stop "$CTID"
-pct template "$CTID"
+pct exec "$CTID" -- rm -f /root/provision.sh
 
 cat <<EOF
 
-==> Template $CTID ready. New devbox:
-  pct clone $CTID 101 --full --hostname dev-01 && pct start 101
-Then log in once as dev:  pct enter 101  ->  su - dev  ->  claude auth login ; opencode auth login
+==> CT $CTID '$NAME' is ready.
+Sign in once:  pct enter $CTID  ->  claude auth login ; opencode auth login
 EOF
