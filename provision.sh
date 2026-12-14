@@ -6,7 +6,7 @@
 #   HyperFrames (+ its headless Chrome), Chromium, whisper.cpp (small model),
 #   VectorCraft CLI, SolidCraft CLI (MCP registered for Claude Code + OpenCode).
 #
-# Env: SSH_PUBKEY  public key allowed to log in as `dev` (your T3 machine's key)
+# No SSH: openssh-server is removed, the box is reached only via `pct enter`.
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
@@ -27,22 +27,18 @@ apt-get -y upgrade
 apt-get install -y --no-install-recommends \
   curl ca-certificates gnupg git jq unzip \
   build-essential cmake ffmpeg python3 chromium
+# Not reachable over SSH from outside.
+apt-get purge -y openssh-server
 
 log "Node.js 22"
 curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
 apt-get install -y nodejs
 
-# ------------------------------------------------------------------ user + ssh
+# ------------------------------------------------------------------ user
 log "User ${APP_USER}"
 id "$APP_USER" >/dev/null 2>&1 || useradd -m -s /bin/bash "$APP_USER"
 grep -q 'HOME/.local/bin' "/home/${APP_USER}/.profile" \
   || echo 'export PATH="$HOME/.local/bin:$PATH"' >> "/home/${APP_USER}/.profile"
-if [ -n "${SSH_PUBKEY:-}" ]; then
-  install -d -m 700 -o "$APP_USER" -g "$APP_USER" "/home/${APP_USER}/.ssh"
-  echo "$SSH_PUBKEY" > "/home/${APP_USER}/.ssh/authorized_keys"
-  chown "$APP_USER:$APP_USER" "/home/${APP_USER}/.ssh/authorized_keys"
-  chmod 600 "/home/${APP_USER}/.ssh/authorized_keys"
-fi
 
 # ------------------------------------------------------------------ dev tools
 log "uv + Python 3.12, agents, HyperFrames (as ${APP_USER})"

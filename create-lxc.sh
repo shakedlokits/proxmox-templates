@@ -4,14 +4,11 @@
 # Creates an unprivileged Debian 13 LXC, runs provision.sh in it, then turns
 # it into a Proxmox template you clone devboxes from.
 #
-#   SSH_PUBKEY="ssh-ed25519 AAAA... t3" \
-#     bash -c "$(curl -fsSL https://raw.githubusercontent.com/shakedlokits/proxmox-templates/main/create-lxc.sh)"
+#   bash -c "$(curl -fsSL https://raw.githubusercontent.com/shakedlokits/proxmox-templates/main/create-lxc.sh)"
 #
-# SSH_PUBKEY: the public key of the machine that runs T3 Code; it may log in as `dev`.
 # Optional:   CTID (9000) CORES (2) MEM (3072) DISK (24) STORAGE (local-lvm) BRIDGE (vmbr0)
 set -euo pipefail
 
-: "${SSH_PUBKEY:?set SSH_PUBKEY to the T3 machine public key}"
 CTID="${CTID:-9000}"
 CORES="${CORES:-2}"
 MEM="${MEM:-3072}"
@@ -48,12 +45,11 @@ done
 
 echo "==> Provisioning (takes a while: whisper.cpp compiles)"
 pct push "$CTID" "$PROVISION" /root/provision.sh
-pct exec "$CTID" -- env SSH_PUBKEY="$SSH_PUBKEY" bash /root/provision.sh
+pct exec "$CTID" -- bash /root/provision.sh
 
 echo "==> Converting to template"
-# Clones must not share SSH host keys / machine-id: Debian regenerates both on
-# a clone's first boot when they are cleared here.
-pct exec "$CTID" -- bash -c 'apt-get clean; rm -f /root/provision.sh /etc/ssh/ssh_host_*; echo uninitialized > /etc/machine-id'
+# Clones must not share a machine-id: systemd makes a new one on first boot.
+pct exec "$CTID" -- bash -c 'apt-get clean; rm -f /root/provision.sh; echo uninitialized > /etc/machine-id'
 pct stop "$CTID"
 pct template "$CTID"
 
@@ -61,5 +57,5 @@ cat <<EOF
 
 ==> Template $CTID ready. New devbox:
   pct clone $CTID 101 --full --hostname dev-01 && pct start 101
-Then log in once as dev:  ssh dev@<ip>  ->  claude auth login ; opencode auth login
+Then log in once as dev:  pct enter 101  ->  su - dev  ->  claude auth login ; opencode auth login
 EOF
